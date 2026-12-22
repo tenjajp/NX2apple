@@ -33,6 +33,33 @@ on:
         options:
           - "Xcode 26.6 (macos-latest)"
           - "Xcode 27.2 (xcode-27)"
+      touch_skins:
+        description: "Touch-control skins: adds support for PNG button skins (copy them to the app's Documents/skin folder). Off = stock buttons, nothing changes"
+        required: true
+        type: choice
+        default: "off"
+        options:
+          - "off"
+          - "on (PNG skins from Documents/skin)"
+      skin_icons:
+        description: "Built-in skins only. Type mxgp3 for the MXGP3 icon set, or your own, e.g. zr=throttle,zl=brake,a=brake_rear+ (blank = letters)"
+        required: false
+        type: string
+        default: ""
+      skin_source:
+        description: "Skin files to put INSIDE the IPA (needs no manual copying). built-in = glossy carbon style generated at build time; repo folder = PNGs in a skin/ folder of THIS repo; Skin_URL = secret with a Drive link to a .zip of PNGs"
+        required: true
+        type: choice
+        default: "none (use Documents/skin only)"
+        options:
+          - "none (use Documents/skin only)"
+          - "built-in carbon style: red"
+          - "built-in carbon style: blue"
+          - "built-in carbon style: green"
+          - "built-in carbon style: orange"
+          - "built-in carbon style: purple"
+          - "repo folder skin/ (your own PNGs)"
+          - "Skin_URL secret (zip of PNGs)"
 
 permissions:
   contents: read
@@ -59,6 +86,12 @@ jobs:
         with:
           repository: seedds/nxnative
           ref: main
+
+      - name: Checkout this repo (for the skin/ folder)
+        if: startsWith(inputs.skin_source, 'repo folder')
+        uses: actions/checkout@v4
+        with:
+          path: _mine
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -244,6 +277,974 @@ jobs:
           PY
           grep -n -B1 -A3 "outputResolutionMotionVectorsEnabled" dm/gfx/nvn/nvn_mtl.m | cut -c1-160 || true
 
+      - name: Add PNG touch-control skin support (optional)
+        if: startsWith(inputs.touch_skins, 'on') || !startsWith(inputs.skin_source, 'none')
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Patches dm/ios/Sources/DmGamepad.m so PNG files in the app's Documents/skin folder
+          # replace the drawn touch buttons. If the upstream code changed and the patch points
+          # are not found, it warns and the build continues with the stock buttons.
+          cat > "$RUNNER_TEMP/patch_touch_skin.py" <<'PYEOF'
+          #!/usr/bin/env python3
+          """Add PNG touch-control skins to nxnative's iOS virtual gamepad (dm/ios/Sources/DmGamepad.m).
+
+          At run time the app looks for PNG files in Documents/skin/ (Files app) and then in the app's own
+          skin/ folder. A key with a matching PNG is drawn from the image; every other key keeps its drawn look.
+          With no skin folder nothing changes. If any anchor in DmGamepad.m is missing (the upstream code changed),
+          this script prints a warning, leaves the file untouched and exits 0 so the build goes on with stock buttons.
+
+          Usage: python patch_touch_skin.py [path/to/DmGamepad.m]
+          """
+          import sys
+          from pathlib import Path
+
+          PATH = Path(sys.argv[1] if len(sys.argv) > 1 else "dm/ios/Sources/DmGamepad.m")
+
+          ANCHOR_METHODS = "- (void)refresh {   // pressed state → fill, sticks → knob position\n"
+          ANCHOR_LAYOUT = (
+              "    in.frame = _knob.bounds; in.path = ip; CGPathRelease(ip);\n"
+              "    [CATransaction commit];\n"
+              "    [self refresh];\n"
+          )
+          ANCHOR_REFRESH_END = (
+              "    _knob.position = CGPointMake(h.x + o.x, h.y + o.y); _knob.fillColor = (_stick[0] ? _cOn : _cIdle).CGColor;\n"
+              "    [CATransaction commit];\n"
+          )
+
+          SKIN_CODE = r'''// ---- Touch-control skins (patch_touch_skin.py) ----
+          // PNG files from Documents/skin/ (then the app's skin/ folder) replace the drawn shape of the key they are named for.
+          // Names: a b x y l3 r3 l r zl zr plus minus, dpad (+ dpad_pressed_left/up/right/down), stick_ring, stick_knob; "<name>_pressed" shows while held.
+          static NSString *const k_skin_names[B_N] = {@"a", @"b", @"x", @"y", @"l3", @"r3", @"l", @"r", @"zl", @"zr", @"plus", @"minus", @"dpad_left", @"dpad_up", @"dpad_right", @"dpad_down"};
+          static NSString *const k_dpad_press[4] = {@"dpad_pressed_left", @"dpad_pressed_up", @"dpad_pressed_right", @"dpad_pressed_down"};
+          static UIImage *skinImage(NSString *name) {
+              static NSMutableDictionary *cache; static NSArray *dirs; static dispatch_once_t once;
+              dispatch_once(&once, ^{
+                  cache = [NSMutableDictionary dictionary];
+                  NSMutableArray *d = [NSMutableArray array];
+                  NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+                  if (docs) [d addObject:[docs stringByAppendingPathComponent:@"skin"]];
+                  NSString *res = NSBundle.mainBundle.resourcePath;
+                  if (res) [d addObject:[res stringByAppendingPathComponent:@"skin"]];
+                  dirs = d;
+              });
+              id hit = cache[name];
+              if (hit) return hit == NSNull.null ? nil : (UIImage *)hit;
+              UIImage *img = nil;
+              for (NSString *dir in dirs) {
+                  NSString *p = [dir stringByAppendingPathComponent:[name stringByAppendingString:@".png"]];
+                  if ([NSFileManager.defaultManager fileExistsAtPath:p]) { img = [UIImage imageWithContentsOfFile:p]; if (img) break; }
+              }
+              cache[name] = img ? (id)img : (id)NSNull.null;
+              return img;
+          }
+          static CALayer *skinLayerNamed(CALayer *host, NSString *name, BOOL create) {
+              for (CALayer *s in host.sublayers) if ([s.name isEqualToString:name]) return s;
+              if (!create) return nil;
+              CALayer *l = [CALayer layer]; l.name = name; l.contentsGravity = kCAGravityResize;
+              [host addSublayer:l]; return l;
+          }
+          static void skinPlace(CALayer *l, CGRect r) { l.bounds = CGRectMake(0, 0, r.size.width, r.size.height); l.position = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r)); }
+          static void skinClear(CAShapeLayer *l) { l.fillColor = nil; l.strokeColor = nil; l.shadowOpacity = 0; }
+
+          - (void)skinLayout {   // after the shapes' paths are set: one image layer per skinned key, over that path's bounding box
+              static BOOL logged;
+              if (!logged) {   // one line in the app's log: which skin files this app can see
+                  logged = YES;
+                  int n = 0; for (int b = 0; b < B_LEFT; b++) if (skinImage(k_skin_names[b])) n++;
+                  NSString *res = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"skin"];
+                  BOOL isDir = NO; BOOL have = [NSFileManager.defaultManager fileExistsAtPath:res isDirectory:&isDir] && isDir;
+                  fprintf(stderr, "skin: %d of 10 key images found; dpad %s, stick ring %s, stick knob %s; app skin folder %s (%s)\n", n,
+                          skinImage(@"dpad") ? "yes" : "no", skinImage(@"stick_ring") ? "yes" : "no", skinImage(@"stick_knob") ? "yes" : "no",
+                          have ? "present" : "MISSING", res.UTF8String);
+              }
+              for (int b = 0; b < B_LEFT; b++) {
+                  UIImage *img = skinImage(k_skin_names[b]);
+                  CGRect r = CGPathGetBoundingBox(_key[b].path);
+                  if (!img || CGRectIsNull(r) || CGRectIsEmpty(r)) continue;
+                  BOOL fresh = skinLayerNamed(_key[b], @"dmskin", NO) == nil;
+                  CALayer *s = skinLayerNamed(_key[b], @"dmskin", YES);
+                  if (fresh) { s.contents = (__bridge id)img.CGImage; s.contentsGravity = kCAGravityResizeAspect; }
+                  // the picture is not stretched to the old shape: it sits in a square centred on that shape (10% larger, room for glow)
+                  CGFloat sd = MAX(r.size.width, r.size.height) * 1.1;
+                  skinPlace(s, CGRectMake(CGRectGetMidX(r) - sd / 2, CGRectGetMidY(r) - sd / 2, sd, sd));
+              }
+              UIImage *dp = skinImage(@"dpad");
+              if (dp) {
+                  CGRect box = CGRectNull;
+                  for (int b = B_LEFT; b <= B_DOWN; b++) box = CGRectUnion(box, CGPathGetBoundingBox(_key[b].path));
+                  if (!CGRectIsNull(box) && !CGRectIsEmpty(box)) {
+                      CALayer *base = skinLayerNamed(_key[B_LEFT], @"dmskin", YES);
+                      base.contents = (__bridge id)dp.CGImage; skinPlace(base, box);
+                      for (int i = 0; i < 4; i++) {
+                          UIImage *pi = skinImage(k_dpad_press[i]);
+                          if (!pi) continue;
+                          CALayer *o = skinLayerNamed(_key[B_LEFT + i], @"dmskin_down", YES);
+                          o.contents = (__bridge id)pi.CGImage; skinPlace(o, box);
+                      }
+                  }
+              }
+              UIImage *ri = skinImage(@"stick_ring");
+              CGRect rr = CGPathGetBoundingBox(_ring.path);
+              if (ri && !CGRectIsNull(rr) && !CGRectIsEmpty(rr)) {
+                  CALayer *s = skinLayerNamed(_ring, @"dmskin", YES);
+                  s.contents = (__bridge id)ri.CGImage; skinPlace(s, rr);
+              }
+              UIImage *ki = skinImage(@"stick_knob");
+              if (ki) {
+                  CALayer *s = skinLayerNamed(_knob, @"dmskin", YES);
+                  s.contents = (__bridge id)ki.CGImage; skinPlace(s, _knob.bounds);
+              }
+          }
+          - (void)skinRefresh {   // after every refresh: hide the drawn look of skinned keys, show pressed images, apply the opacity setting
+              uint64_t all = _faceBits | _dpadBits | _btnBits;
+              CGFloat op = _padOpacity / 100.0;
+              BOOL dpadSkin = skinLayerNamed(_key[B_LEFT], @"dmskin", NO) != nil;
+              [CATransaction begin]; [CATransaction setDisableActions:YES];
+              for (int b = 0; b < B_N; b++) {
+                  BOOL on = (all >> b) & 1;
+                  if (b >= B_LEFT) {
+                      if (!dpadSkin) continue;
+                      skinClear(_key[b]);
+                      CALayer *base = skinLayerNamed(_key[b], @"dmskin", NO);
+                      if (base) base.opacity = op;
+                      CALayer *o = skinLayerNamed(_key[b], @"dmskin_down", NO);
+                      if (o) { o.hidden = !on; o.opacity = op; }
+                      continue;
+                  }
+                  CALayer *s = skinLayerNamed(_key[b], @"dmskin", NO);
+                  if (!s) continue;
+                  skinClear(_key[b]); _label[b].hidden = YES;
+                  UIImage *pressed = on ? skinImage([k_skin_names[b] stringByAppendingString:@"_pressed"]) : nil;
+                  UIImage *img = pressed ? pressed : skinImage(k_skin_names[b]);
+                  s.contents = (__bridge id)img.CGImage;
+                  s.transform = (on && !pressed) ? CATransform3DMakeScale(0.92, 0.92, 1) : CATransform3DIdentity;
+                  s.opacity = op;
+              }
+              CALayer *rs = skinLayerNamed(_ring, @"dmskin", NO);
+              if (rs) { skinClear(_ring); rs.opacity = op; }
+              CALayer *ks = skinLayerNamed(_knob, @"dmskin", NO);
+              if (ks) {
+                  skinClear(_knob);
+                  for (CALayer *c in _knob.sublayers) if ([c isKindOfClass:CAShapeLayer.class]) c.hidden = YES;
+                  UIImage *kp = _stick[0] ? skinImage(@"stick_knob_pressed") : nil;
+                  UIImage *kimg = kp ? kp : skinImage(@"stick_knob");
+                  ks.contents = (__bridge id)kimg.CGImage; ks.opacity = op;
+              }
+              [CATransaction commit];
+          }
+          '''
+
+
+          def main() -> int:
+              if not PATH.is_file():
+                  print(f"::warning::{PATH} not found; touch skins not added.")
+                  return 0
+              text = PATH.read_text(encoding="utf-8")
+              if "dmskin" in text:
+                  print("::notice::Touch skins are already in DmGamepad.m.")
+                  return 0
+              for name, anchor in (("methods", ANCHOR_METHODS), ("layout", ANCHOR_LAYOUT), ("refresh", ANCHOR_REFRESH_END)):
+                  n = text.count(anchor)
+                  if n != 1:
+                      print(f"::warning::Touch skins not added: anchor '{name}' found {n} times (expected 1); the upstream code changed.")
+                      return 0
+              text = text.replace(ANCHOR_METHODS, SKIN_CODE + ANCHOR_METHODS, 1)
+              text = text.replace(
+                  ANCHOR_LAYOUT,
+                  "    in.frame = _knob.bounds; in.path = ip; CGPathRelease(ip);\n    [self skinLayout];\n    [CATransaction commit];\n    [self refresh];\n",
+                  1,
+              )
+              text = text.replace(
+                  ANCHOR_REFRESH_END,
+                  ANCHOR_REFRESH_END.replace("    [CATransaction commit];\n", "    [self skinRefresh];\n    [CATransaction commit];\n"),
+                  1,
+              )
+              PATH.write_text(text, encoding="utf-8")
+              print(f"Patched {PATH}: touch-control skins (Documents/skin/*.png).")
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PYEOF
+          python "$RUNNER_TEMP/patch_touch_skin.py" dm/ios/Sources/DmGamepad.m
+          grep -c "dmskin" dm/ios/Sources/DmGamepad.m || true
+
+      - name: Prepare skin files to embed in the IPA
+        if: ${{ !startsWith(inputs.skin_source, 'none') }}
+        env:
+          SKIN_SOURCE: ${{ inputs.skin_source }}
+          SKIN_ICONS: ${{ inputs.skin_icons }}
+          SKIN_URL: ${{ secrets.Skin_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEST="$RUNNER_TEMP/skin_embed"
+          rm -rf "$DEST"; mkdir -p "$DEST"
+
+          case "$SKIN_SOURCE" in
+            built-in*)
+              ACCENT="${SKIN_SOURCE##*: }"
+              python -m pip install --quiet pillow numpy scipy
+              cat > "$RUNNER_TEMP/make_skin_moto.py" <<'PYEOF'
+          #!/usr/bin/env python3
+          """Glass-bezel / red-neon / carbon-fibre touch-control skin for nxnative's PNG skin loader.
+
+              python3 make_skin_moto.py [output_dir] [--accent red|blue|green|orange|purple]
+                                        [--icons "mxgp3"]   or   [--icons "a=brake+,zr=throttle,dpad_down=respawn"]
+
+          icons: throttle brake clutch rider target camera pause minus gear_up gear_down look_back rewind respawn
+                 a trailing + keeps the key's letter above the icon (a=brake+)
+          keys:  a b x y l3 r3 zl zr l r plus minus dpad_up dpad_down dpad_left dpad_right
+          presets: mxgp3 = ZR throttle, ZL front brake, A rear brake, X gear up, B gear down, Y look back,
+                   L clutch, R rewind, D-pad down respawn, + pause
+          Keys without an icon get their letter.
+
+          Needs: pillow, numpy, scipy.  All art is drawn here: original shapes, letters and
+          simple icons, no game logos.  File names and sizes match patch_touch_skin.py.
+          """
+          import math
+          import sys
+          from pathlib import Path
+
+          import numpy as np
+          from PIL import Image, ImageDraw, ImageFilter, ImageFont
+          from scipy.ndimage import distance_transform_edt, gaussian_filter
+
+          argv = sys.argv[1:]
+
+
+          def opt(name, default):
+              if name in argv:
+                  i = argv.index(name)
+                  v = argv[i + 1] if i + 1 < len(argv) else default
+                  del argv[i:i + 2]
+                  return v
+              return default
+
+
+          accent_name = opt("--accent", "red")
+          icon_arg = opt("--icons", "")
+          OUT = Path(argv[0] if argv else "skin_moto")
+          OUT.mkdir(parents=True, exist_ok=True)
+          PRESETS = {
+              "mxgp3": {"zr": "throttle", "zl": "brake", "a": "brake_rear+", "x": "gear_up+", "b": "gear_down+",
+                        "y": "look_back+", "l": "clutch", "r": "rewind", "dpad_down": "respawn",
+                        "plus": "pause", "minus": "minus"},
+          }
+          ICONS = {}
+          for part in icon_arg.split(","):
+              part = part.strip().lower()
+              if part in PRESETS:
+                  ICONS.update(PRESETS[part])
+              elif "=" in part:
+                  k, v = part.split("=", 1)
+                  if v.strip() not in ("", "none", "letter"):
+                      ICONS[k.strip()] = v.strip()
+
+          ACCENTS = {  # (bright, mid, dark)
+              "red": ((255, 110, 112), (238, 36, 48), (120, 10, 24)),
+              "blue": ((140, 205, 255), (44, 128, 240), (14, 48, 130)),
+              "green": ((150, 245, 165), (44, 200, 86), (12, 96, 40)),
+              "orange": ((255, 200, 120), (245, 140, 34), (140, 58, 8)),
+              "purple": ((220, 165, 255), (156, 78, 236), (70, 22, 130)),
+          }
+          HI, MID, LO = [np.array(c, dtype=np.float32) for c in ACCENTS.get(accent_name, ACCENTS["red"])]
+          SS = 2
+          FONTS = [
+              "/usr/share/fonts/truetype/dejavu/DejaVuSansCondensed-Bold.ttf",
+              "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+              "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+              "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+              "/System/Library/Fonts/Helvetica.ttc",
+          ]
+          WHITE = (247, 248, 251, 255)
+
+
+          def font(px):
+              for f in FONTS:
+                  if Path(f).is_file():
+                      return ImageFont.truetype(f, int(px))
+              return ImageFont.load_default()
+
+
+          def S(v):
+              if isinstance(v, (list, tuple)):
+                  return [S(x) for x in v]
+              return v * SS
+
+
+          def new_mask(w, h):
+              return Image.new("L", (w * SS, h * SS), 0)
+
+
+          def round_corners(m, px):
+              b = m.filter(ImageFilter.GaussianBlur(px * SS))
+              return b.point(lambda v: 255 if v > 150 else 0).filter(ImageFilter.GaussianBlur(0.6 * SS)).point(lambda v: 255 if v > 127 else 0)
+
+
+          # ======================================================================
+          #  the glass button renderer
+          # ======================================================================
+          def glass(mask, u=1.0, pressed=False, bezel=13, gap=2.2, rim=5.5, body_alpha=250, face_fn=None, glow=0.2):
+              """Frosted-glass bezel → black gap → neon rim → carbon-fibre face with a red inner glow.
+              `u` scales all widths (1.0 = a 256 px key)."""
+              m = np.array(mask) > 127
+              H, W = m.shape
+              d = distance_transform_edt(m).astype(np.float32)
+              ds = gaussian_filter(d, 2.0 * SS)
+              gy, gx = np.gradient(ds)
+              nrm = np.hypot(gx, gy) + 1e-6
+              nx, ny = -gx / nrm, -gy / nrm                       # outward normal
+              light = np.clip(nx * -0.55 + ny * -0.83, -1, 1)     # light from the top-left
+              yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+              t = (yy / max(H - 1, 1))[..., None]
+
+              bz, gp, rm = bezel * u * SS, gap * u * SS, rim * u * SS
+              b_end, g_end, r_end = bz, bz + gp, bz + gp + rm
+              out = np.zeros((H, W, 4), dtype=np.float32)
+
+              # ---------------- frosted glass bezel
+              lt = light[..., None]
+              gcol = 150 + 80 * lt + 20 * (1 - t)
+              gcol = np.repeat(np.clip(gcol, 40, 255), 3, axis=2)
+              gcol[..., 2] += 6
+              g_alpha = 58 + 80 * np.clip(light, 0, 1) + 30 * np.clip(-light, 0, 1) * 0.0 + 26 * (1 - np.clip(d / b_end, 0, 1))
+              g_alpha = g_alpha + 85 * (d < 1.4 * SS) * (0.35 + 0.65 * np.clip(light, 0, 1))
+              g_alpha = g_alpha + 40 * np.clip(-light, 0, 1) * (d < 3 * SS)        # bottom-right rim light
+              in_bezel = d <= b_end
+              out[..., :3] = np.where(in_bezel[..., None], gcol, out[..., :3])
+              out[..., 3] = np.where(in_bezel, g_alpha, 0)
+
+              # ---------------- black gap
+              in_gap = (d > b_end) & (d <= g_end)
+              out[..., :3] = np.where(in_gap[..., None], np.array((6, 6, 8), dtype=np.float32), out[..., :3])
+              out[..., 3] = np.where(in_gap, 255, out[..., 3])
+
+              # ---------------- neon rim
+              rim_t = np.clip((d - g_end) / max(rm, 1), 0, 1)
+              top = np.where(t < 0.55, HI + (MID - HI) * (t / 0.55), MID + (LO - MID) * ((t - 0.55) / 0.45))
+              core = 1 - np.abs(rim_t - 0.5) * 2                      # brightest at the middle of the rim
+              rimc = top * (0.62 + 0.55 * core[..., None]) + 35 * core[..., None] * (0.4 + np.clip(lt, 0, 1))
+              if pressed:
+                  rimc = rimc * 0.6 + HI * 0.5 + 45
+              in_rim = (d > g_end) & (d <= r_end)
+              out[..., :3] = np.where(in_rim[..., None], np.clip(rimc, 0, 255), out[..., :3])
+              out[..., 3] = np.where(in_rim, 255, out[..., 3])
+
+              # ---------------- carbon face
+              face = d > r_end
+              cell = 2 * SS
+              uu = (xx // cell).astype(np.int32)
+              vv = (yy // cell).astype(np.int32)
+              wv = ((uu + vv) % 2)
+              fx = (xx % cell) / cell
+              fy = (yy % cell) / cell
+              thread = np.where(wv == 1, fx, fy)
+              carbon = 13 + 15 * thread + 4 * (((uu // 2 + vv) % 2))
+              carbon = carbon[..., None] * np.array((1.0, 1.0, 1.04), dtype=np.float32)
+              band = np.exp(-(((xx / W) - (yy / H) * 0.9 - 0.12) / 0.22) ** 2)[..., None]   # broad diagonal sheen
+              carbon = carbon + band * 20
+              depth = np.clip((d - r_end) / (26 * u * SS), 0, 1)[..., None]
+              glow_in = np.exp(-(d - r_end) / (11 * u * SS))[..., None] * (1.0 if pressed else 0.62)
+              carbon = carbon * (0.55 + 0.45 * depth) + MID * glow_in * 0.62
+              if pressed:
+                  carbon = carbon * 0.6 + LO * 0.9 + MID * 0.25
+              if face_fn is not None:
+                  carbon = face_fn(carbon, d, xx, yy, W, H)
+              out[..., :3] = np.where(face[..., None], np.clip(carbon, 0, 255), out[..., :3])
+              out[..., 3] = np.where(face, body_alpha, out[..., 3])
+
+              # edge anti-alias and mask
+              edge = np.clip(d / (1.2 * SS), 0, 1)
+              out[..., 3] = out[..., 3] * edge * m
+              img = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), "RGBA")
+
+              # ---------------- soft accent glow around the whole key
+              k = Image.new("RGBA", img.size, tuple(int(c) for c in MID) + (0,))
+              a = mask.filter(ImageFilter.GaussianBlur(9 * u * SS)).point(lambda v: int(v * (glow + (0.35 if pressed else 0))))
+              k.putalpha(a)
+              img = Image.alpha_composite(k, img)
+
+              # ---------------- glossy glass sweep over the upper-left of the bezel/face
+              sweep = Image.new("L", img.size, 0)
+              sd = ImageDraw.Draw(sweep)
+              sd.ellipse([-W * 0.25, -H * 0.62, W * 1.25, H * 0.42], fill=255)
+              sweep = sweep.filter(ImageFilter.GaussianBlur(6 * SS))
+              sw = Image.new("RGBA", img.size, (255, 255, 255, 0))
+              sw.putalpha(Image.fromarray((np.array(sweep).astype(np.float32) * (np.array(mask) > 127) * 0.075).astype(np.uint8)))
+              return Image.alpha_composite(img, sw)
+
+
+          def finish(img, name, w, h, pressed=False):
+              img = img.resize((w, h), Image.LANCZOS)
+              img.save(OUT / f"{name}{'_pressed' if pressed else ''}.png")
+
+
+          # ======================================================================
+          #  glyphs / icons
+          # ======================================================================
+          def layer_for(img):
+              return Image.new("RGBA", img.size, (0, 0, 0, 0))
+
+
+          def add_glyphs(img, layer, strength=0.85):
+              sh = Image.new("RGBA", layer.size, (0, 0, 0, 0))
+              sh.putalpha(layer.split()[3].filter(ImageFilter.GaussianBlur(2.4 * SS)).point(lambda v: int(v * strength)))
+              shifted = Image.new("RGBA", layer.size, (0, 0, 0, 0))
+              shifted.paste(sh, (0, 2 * SS))
+              return Image.alpha_composite(Image.alpha_composite(img, shifted), layer)
+
+
+          def text(layer, cx, cy, s, px, fill=WHITE):
+              d = ImageDraw.Draw(layer)
+              f = font(px * SS)
+              box = d.textbbox((0, 0), s, font=f)
+              d.text((cx * SS - (box[0] + box[2]) / 2, cy * SS - (box[1] + box[3]) / 2), s, font=f, fill=fill)
+
+
+          def metal(mask, light=(240, 242, 246), dark=(116, 120, 130)):
+              """Fill an L mask with a brushed-metal vertical gradient."""
+              a = np.array(mask).astype(np.float32) / 255
+              H, W = a.shape
+              t = (np.mgrid[0:H, 0:W][0] / max(H - 1, 1))[..., None]
+              c = np.array(light, dtype=np.float32) * (1 - t) + np.array(dark, dtype=np.float32) * t
+              rgba = np.concatenate([c, (a * 255)[..., None]], axis=2)
+              return Image.fromarray(np.clip(rgba, 0, 255).astype(np.uint8), "RGBA")
+
+
+          def icon_canvas(n=200):
+              k = 4
+              return n * k, k
+
+
+          def ic_throttle():
+              N, k = icon_canvas()
+              m = Image.new("L", (N, N), 0)
+              d = ImageDraw.Draw(m)
+              d.rounded_rectangle([30 * k, 68 * k, 168 * k, 132 * k], radius=22 * k, fill=255)
+              d.rounded_rectangle([12 * k, 56 * k, 44 * k, 144 * k], radius=9 * k, fill=255)
+              d.ellipse([160 * k, 74 * k, 186 * k, 126 * k], fill=255)
+              img = metal(m)
+              dd = ImageDraw.Draw(img)
+              for i in range(9):                                   # grip ribs
+                  x = 60 + i * 12
+                  dd.line([(x * k, 74 * k), ((x - 9) * k, 126 * k)], fill=(34, 36, 44, 255), width=3 * k)
+              dd.line([(46 * k, 60 * k), (46 * k, 140 * k)], fill=(30, 32, 40, 255), width=3 * k)
+              return img.rotate(-24, resample=Image.BICUBIC, expand=False)
+
+
+          def ic_brake():
+              N, k = icon_canvas()
+              m = Image.new("L", (N, N), 0)
+              d = ImageDraw.Draw(m)
+              d.ellipse([14 * k, 14 * k, 186 * k, 186 * k], fill=255)
+              d.ellipse([56 * k, 56 * k, 144 * k, 144 * k], fill=0)
+              d.ellipse([76 * k, 76 * k, 124 * k, 124 * k], fill=255)
+              for i in range(12):                                  # cooling holes
+                  a = math.radians(i * 30 + 15)
+                  cx, cy = 100 + math.cos(a) * 66, 100 + math.sin(a) * 66
+                  d.ellipse([(cx - 6) * k, (cy - 6) * k, (cx + 6) * k, (cy + 6) * k], fill=0)
+              for i in range(6):                                   # spokes
+                  a = math.radians(i * 60)
+                  d.line([(100 * k, 100 * k), ((100 + math.cos(a) * 62) * k, (100 + math.sin(a) * 62) * k)], fill=255, width=7 * k)
+              img = metal(m)
+              dd = ImageDraw.Draw(img)
+              for i in range(5):
+                  a = math.radians(i * 72)
+                  cx, cy = 100 + math.cos(a) * 14, 100 + math.sin(a) * 14
+                  dd.ellipse([(cx - 3) * k, (cy - 3) * k, (cx + 3) * k, (cy + 3) * k], fill=(34, 36, 44, 255))
+              return img
+
+
+          def ic_clutch():
+              N, k = icon_canvas()
+              m = Image.new("L", (N, N), 0)
+              d = ImageDraw.Draw(m)
+              d.rounded_rectangle([88 * k, 36 * k, 112 * k, 140 * k], radius=10 * k, fill=255)
+              d.ellipse([70 * k, 18 * k, 130 * k, 56 * k], fill=255)
+              d.rounded_rectangle([54 * k, 128 * k, 146 * k, 168 * k], radius=12 * k, fill=255)
+              img = metal(m)
+              dd = ImageDraw.Draw(img)
+              dd.ellipse([92 * k, 140 * k, 108 * k, 156 * k], fill=(34, 36, 44, 255))
+              return img
+
+
+          def ic_rider():
+              N, k = icon_canvas()
+              m = Image.new("L", (N, N), 0)
+              d = ImageDraw.Draw(m)
+              for cx, cy in ((46, 142), (156, 128)):               # wheels
+                  d.ellipse([(cx - 26) * k, (cy - 26) * k, (cx + 26) * k, (cy + 26) * k], fill=255)
+                  d.ellipse([(cx - 17) * k, (cy - 17) * k, (cx + 17) * k, (cy + 17) * k], fill=0)
+                  d.ellipse([(cx - 5) * k, (cy - 5) * k, (cx + 5) * k, (cy + 5) * k], fill=255)
+              d.line([(156 * k, 128 * k), (132 * k, 84 * k)], fill=255, width=7 * k)      # fork
+              d.line([(46 * k, 142 * k), (98 * k, 116 * k)], fill=255, width=8 * k)       # swingarm
+              d.polygon([(70 * k, 112 * k), (130 * k, 96 * k), (122 * k, 118 * k), (92 * k, 128 * k)], fill=255)  # tank/engine
+              d.line([(132 * k, 84 * k), (146 * k, 78 * k)], fill=255, width=6 * k)       # bars
+              d.polygon([(70 * k, 98 * k), (96 * k, 90 * k), (100 * k, 106 * k), (74 * k, 112 * k)], fill=255)    # seat
+              d.ellipse([84 * k, 38 * k, 120 * k, 92 * k], fill=255)                      # torso
+              d.ellipse([108 * k, 18 * k, 134 * k, 44 * k], fill=255)                     # helmet
+              d.line([(112 * k, 62 * k), (142 * k, 80 * k)], fill=255, width=7 * k)       # arm
+              d.line([(94 * k, 84 * k), (86 * k, 120 * k)], fill=255, width=9 * k)        # leg
+              return metal(m).rotate(14, resample=Image.BICUBIC)
+
+
+          def ic_target():
+              N, k = icon_canvas()
+              m = Image.new("L", (N, N), 0)
+              d = ImageDraw.Draw(m)
+              d.ellipse([22 * k, 22 * k, 178 * k, 178 * k], fill=255)
+              d.ellipse([34 * k, 34 * k, 166 * k, 166 * k], fill=0)
+              for a in (0, 90, 180, 270):
+                  r = math.radians(a)
+                  d.line([((100 + math.cos(r) * 62) * k, (100 + math.sin(r) * 62) * k), ((100 + math.cos(r) * 92) * k, (100 + math.sin(r) * 92) * k)], fill=255, width=9 * k)
+              return metal(m)
+
+
+          def ic_camera():
+              N, k = icon_canvas()
+              m = Image.new("L", (N, N), 0)
+              d = ImageDraw.Draw(m)
+              d.rounded_rectangle([20 * k, 56 * k, 180 * k, 162 * k], radius=22 * k, fill=255)
+              d.rounded_rectangle([64 * k, 34 * k, 124 * k, 66 * k], radius=10 * k, fill=255)
+              d.ellipse([60 * k, 76 * k, 140 * k, 150 * k], fill=0)
+              d.ellipse([76 * k, 90 * k, 124 * k, 136 * k], fill=255)
+              return metal(m)
+
+
+          def ic_pause():
+              N, k = icon_canvas()
+              m = Image.new("L", (N, N), 0)
+              d = ImageDraw.Draw(m)
+              for x in (52, 114):
+                  d.rounded_rectangle([x * k, 30 * k, (x + 36) * k, 170 * k], radius=10 * k, fill=255)
+              return metal(m)
+
+
+          ICON_FN = {"throttle": ic_throttle, "brake": ic_brake, "clutch": ic_clutch, "rider": ic_rider,
+                     "target": ic_target, "camera": ic_camera, "pause": ic_pause}
+
+
+          def paste_icon(layer, name, cx, cy, size):
+              ic = ICON_FN[name]()
+              px = int(size * SS)
+              ic = ic.resize((px, px), Image.LANCZOS)
+              layer.alpha_composite(ic, (int(cx * SS - px / 2), int(cy * SS - px / 2)))
+
+
+          def label(layer, key, text_label, cx, cy, size_letter, size_icon):
+              if key in ICONS and ICONS[key] in ICON_FN:
+                  paste_icon(layer, ICONS[key], cx, cy, size_icon)
+                  if ICONS[key] == "target":
+                      text(layer, cx, cy + 2, text_label, 52 if len(text_label) < 2 else 44)
+              else:
+                  text(layer, cx, cy + 2, text_label, size_letter)
+
+
+          # ======================================================================
+          #  shapes + keys
+          # ======================================================================
+          def diamond_mask(w, h, cx, cy, r, round_px=9):
+              m = new_mask(w, h)
+              ImageDraw.Draw(m).polygon(S([(cx, cy - r), (cx + r, cy), (cx, cy + r), (cx - r, cy)]), fill=255)
+              return round_corners(m, round_px)
+
+
+          def circle_mask(w, h, cx, cy, r):
+              m = new_mask(w, h)
+              ImageDraw.Draw(m).ellipse(S([cx - r, cy - r, cx + r, cy + r]), fill=255)
+              return m
+
+
+          def drop_mask(tip_left, r=116, w=256, h=256):
+              cx = w - r - 8 if tip_left else r + 8
+              cy = h - r - 8
+              tipx = 18 if tip_left else w - 18
+              tipy = 18
+              dx, dy = tipx - cx, tipy - cy
+              dist = math.hypot(dx, dy)
+              ang = math.atan2(dy, dx)
+              th = math.acos(r / dist)
+              p1 = (cx + r * math.cos(ang + th), cy + r * math.sin(ang + th))
+              p2 = (cx + r * math.cos(ang - th), cy + r * math.sin(ang - th))
+              m = new_mask(w, h)
+              d = ImageDraw.Draw(m)
+              d.ellipse(S([cx - r, cy - r, cx + r, cy + r]), fill=255)
+              d.polygon(S([(tipx, tipy), p1, (cx, cy), p2]), fill=255)
+              return round_corners(m, 7), cx, cy
+
+
+          def pill_mask(w=400, h=224):
+              m = new_mask(w, h)
+              ImageDraw.Draw(m).rounded_rectangle(S([14, 22, w - 14, h - 22]), radius=S(88), fill=255)
+              return m
+
+
+          def face_key(key, label_txt, pressed):
+              w = h = 256
+              img = glass(diamond_mask(w, h, 128, 128, 122), 1.0, pressed)
+              g = layer_for(img)
+              label(g, key, label_txt, 128, 130, 104, 150)
+              finish(add_glyphs(img, g), key, w, h, pressed)
+
+
+          def click_key(key, label_txt, pressed):
+              w = h = 256
+              img = glass(circle_mask(w, h, 128, 128, 120), 1.0, pressed)
+              g = layer_for(img)
+              label(g, key, label_txt, 128, 130, 90, 136)
+              finish(add_glyphs(img, g), key, w, h, pressed)
+
+
+          def drop_key(key, label_txt, tip_left, pressed):
+              w = h = 256
+              m, cx, cy = drop_mask(tip_left)
+              img = glass(m, 1.0, pressed)
+              g = layer_for(img)
+              label(g, key, label_txt, cx, cy + 2, 96 if len(label_txt) < 2 else 84, 140)
+              finish(add_glyphs(img, g), key, w, h, pressed)
+
+
+          def pill_key(key, kind, pressed):
+              w, h = 400, 224
+              img = glass(pill_mask(w, h), 0.95, pressed, bezel=12, rim=5)
+              g = layer_for(img)
+              if kind == "plus":
+                  paste_icon(g, "pause", 200, 112, 112)
+              else:
+                  paste_icon(g, "camera", 200, 112, 118)
+              finish(add_glyphs(img, g), key, w, h, pressed)
+
+
+          # D-pad arms: exact geometry the app draws (96 pt box -> 384 px)
+          ARM_W, ARM_R, ARM_IN, K = 17, 48, 11, 4
+
+
+          def arm_pts(angle):
+              v = [(-ARM_W, -ARM_R), (ARM_W, -ARM_R), (ARM_W, -(ARM_IN + ARM_W)), (0, -ARM_IN), (-ARM_W, -(ARM_IN + ARM_W))]
+              cs, sn = math.cos(angle), math.sin(angle)
+              return [((48 + x * cs - y * sn) * K, (48 + x * sn + y * cs) * K) for x, y in v]
+
+
+          def arm_mask(angle, size=384):
+              m = new_mask(size, size)
+              ImageDraw.Draw(m).polygon(S(arm_pts(angle)), fill=255)
+              return round_corners(m, 6)
+
+
+          def chevron(d, cx, cy, ang, size, width):
+              ux, uy = math.sin(ang), -math.cos(ang)
+              px, py = -uy, ux
+              tip = (cx + ux * size * 0.5, cy + uy * size * 0.5)
+              a = (cx - ux * size * 0.5 + px * size, cy - uy * size * 0.5 + py * size)
+              b = (cx - ux * size * 0.5 - px * size, cy - uy * size * 0.5 - py * size)
+              d.line([tuple(S(a)), tuple(S(tip)), tuple(S(b))], fill=WHITE, width=int(width * SS), joint="curve")
+              r = width / 2
+              for p in (a, tip, b):
+                  d.ellipse([S(p[0] - r), S(p[1] - r), S(p[0] + r), S(p[1] + r)], fill=WHITE)
+
+
+          def dpad_arm(angle, pressed, size=384):
+              img = glass(arm_mask(angle), 0.62, pressed, bezel=11, gap=2.4, rim=5.2, glow=0.4)
+              g = layer_for(img)
+              d = ImageDraw.Draw(g)
+              ux, uy = math.sin(angle), -math.cos(angle)
+              for off in (128, 152):
+                  chevron(d, size / 2 + ux * off, size / 2 + uy * off, angle, 26, 11)
+              return add_glyphs(img, g)
+
+
+          def dpad():
+              size = 384
+              arms = {"up": 0, "right": math.pi / 2, "down": math.pi, "left": -math.pi / 2}
+              base = Image.new("RGBA", (size * SS, size * SS), (0, 0, 0, 0))
+              for name, a in arms.items():
+                  base = Image.alpha_composite(base, dpad_arm(a, False))
+              finish(base, "dpad", size, size)
+              for name, a in arms.items():
+                  finish(dpad_arm(a, True), f"dpad_pressed_{name}", size, size)
+
+
+          def stick_ring():
+              w = h = 512
+
+              def face(carbon, d, xx, yy, W, H):
+                  r = np.hypot(xx - W / 2, yy - H / 2) / (W / 2)
+                  for rr in (0.60, 0.43):                          # engraved concentric lines
+                      carbon = carbon + (np.abs(r - rr) < 0.004)[..., None] * 38
+                  return carbon
+
+              m = circle_mask(w, h, 256, 256, 242)
+              img = glass(m, 1.9, False, bezel=13, gap=2.2, rim=5.5, body_alpha=232, face_fn=face)
+              g = layer_for(img)
+              d = ImageDraw.Draw(g)
+              for a in (0, 90, 180, 270):
+                  rad = math.radians(a)
+                  cx, cy = 256 + math.cos(rad) * 190, 256 + math.sin(rad) * 190
+                  ux, uy = math.cos(rad), math.sin(rad)
+                  px, py = -uy, ux
+                  d.polygon(S([(cx + ux * 20, cy + uy * 20), (cx - ux * 10 + px * 24, cy - uy * 10 + py * 24), (cx - ux * 10 - px * 24, cy - uy * 10 - py * 24)]), fill=(232, 234, 238, 255))
+              # glowing accent arcs hugging the rim (strongest on the left and right, like the real thing)
+              arcs = Image.new("RGBA", img.size, (0, 0, 0, 0))
+              ad = ImageDraw.Draw(arcs)
+              for a0, a1, wd in ((150, 210, 14), (-30, 30, 14), (215, 240, 8), (-55, -35, 8), (120, 145, 8), (35, 60, 8)):
+                  ad.arc(S([58, 58, 454, 454]), a0, a1, fill=tuple(int(c) for c in MID) + (255,), width=S(wd))
+              halo = arcs.filter(ImageFilter.GaussianBlur(7 * SS))
+              img = Image.alpha_composite(Image.alpha_composite(img, halo), arcs)
+              finish(add_glyphs(img, g), "stick_ring", w, h)
+
+
+          def stick_knob(pressed):
+              w = h = 256
+              R = 120
+              img = Image.new("RGBA", (w * SS, h * SS), (0, 0, 0, 0))
+              H, W = img.size[1], img.size[0]
+              yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+              cx, cy = W / 2, H / 2
+              r = np.hypot(xx - cx, yy - cy) / (R * SS)
+              arr = np.zeros((H, W, 4), dtype=np.float32)
+
+              # chrome outer ring: vertical highlight bands
+              ang = np.arctan2(yy - cy, xx - cx)
+              chrome = 120 + 110 * np.sin(ang * 1.0 - 2.2) ** 3 + 18 * np.sin(ang * 3 + 0.5)
+              ring = (r <= 1.0) & (r > 0.80)
+              arr[..., :3] = np.where(ring[..., None], np.clip(chrome, 40, 255)[..., None], arr[..., :3])
+              # thin dark groove
+              groove = (r <= 0.80) & (r > 0.755)
+              arr[..., :3] = np.where(groove[..., None], np.array((8, 8, 10), dtype=np.float32), arr[..., :3])
+              # glossy black dome
+              dome = r <= 0.755
+              base = 8 + 22 * np.clip(1 - np.hypot((xx - cx + 0.20 * R * SS) / (R * SS), (yy - cy + 0.30 * R * SS) / (R * SS)) / 0.62, 0, 1) ** 1.5 * 255 / 22 * 0.55
+              dome_c = np.repeat(np.clip(base + 10, 0, 255)[..., None], 3, axis=2)
+              dome_c = dome_c + MID * (np.clip((r - 0.45) / 0.3, 0, 1) ** 2)[..., None] * (0.35 if not pressed else 0.9)
+              arr[..., :3] = np.where(dome[..., None], dome_c, arr[..., :3])
+              arr[..., 3] = np.where(r <= 1.0, 255, 0) * np.clip((1.0 - r) * (R * SS) / 1.2, 0, 1)
+              img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGBA")
+              d = ImageDraw.Draw(img)
+              # specular highlight arc on the dome
+              d.arc(S([128 - 78, 128 - 78, 128 + 78, 128 + 78]), 200, 285, fill=(255, 255, 255, 120), width=S(6))
+              k = Image.new("RGBA", img.size, tuple(int(c) for c in MID) + (0,))
+              k.putalpha(circle_mask(w, h, 128, 128, R).filter(ImageFilter.GaussianBlur(8 * SS)).point(lambda v: int(v * (0.7 if pressed else 0.22))))
+              finish(Image.alpha_composite(k, img), "stick_knob", w, h, pressed)
+
+
+
+          # ======================================================================
+          #  extra icons (gear, look back, rewind, respawn, minus, brake pedal)
+          # ======================================================================
+          def arc_arrow(d, k, cx, cy, r, a0, a1, width):
+              d.arc([(cx - r) * k, (cy - r) * k, (cx + r) * k, (cy + r) * k], a0, a1, fill=255, width=int(width * k))
+              a = math.radians(a1)
+              px, py = cx + r * math.cos(a), cy + r * math.sin(a)
+              tx, ty = -math.sin(a), math.cos(a)
+              nx, ny = math.cos(a), math.sin(a)
+              h = width * 1.9
+              d.polygon([((px + tx * h * 1.5) * k, (py + ty * h * 1.5) * k),
+                         ((px + nx * h) * k, (py + ny * h) * k),
+                         ((px - nx * h) * k, (py - ny * h) * k)], fill=255)
+
+
+          def ic_gear(up):
+              N, k = icon_canvas()
+              m = Image.new("L", (N, N), 0)
+              d = ImageDraw.Draw(m)
+              cx, cy, r = 84, 100, 50
+              d.ellipse([(cx - r) * k, (cy - r) * k, (cx + r) * k, (cy + r) * k], fill=255)
+              for i in range(10):
+                  a = math.radians(i * 36)
+                  x, y = cx + math.cos(a) * (r + 6), cy + math.sin(a) * (r + 6)
+                  pts = []
+                  for dx, dy in ((-9, -9), (9, -9), (9, 9), (-9, 9)):
+                      ca, sa = math.cos(a), math.sin(a)
+                      pts.append(((x + dx * ca - dy * sa) * k, (y + dx * sa + dy * ca) * k))
+                  d.polygon(pts, fill=255)
+              d.ellipse([(cx - 22) * k, (cy - 22) * k, (cx + 22) * k, (cy + 22) * k], fill=0)
+              # arrow
+              if up:
+                  d.polygon([(168 * k, 46 * k), (194 * k, 86 * k), (142 * k, 86 * k)], fill=255)
+                  d.rectangle([160 * k, 84 * k, 176 * k, 152 * k], fill=255)
+              else:
+                  d.polygon([(168 * k, 154 * k), (194 * k, 114 * k), (142 * k, 114 * k)], fill=255)
+                  d.rectangle([160 * k, 48 * k, 176 * k, 116 * k], fill=255)
+              return metal(m)
+
+
+          def ic_look_back():
+              N, k = icon_canvas()
+              m = Image.new("L", (N, N), 0)
+              d = ImageDraw.Draw(m)
+              arc_arrow(d, k, 100, 104, 62, 200, 470, 18)
+              d.ellipse([84 * k, 88 * k, 116 * k, 120 * k], fill=255)
+              return metal(m)
+
+
+          def ic_rewind():
+              N, k = icon_canvas()
+              m = Image.new("L", (N, N), 0)
+              d = ImageDraw.Draw(m)
+              for ox in (0, 78):
+                  d.polygon([((20 + ox) * k, 100 * k), ((92 + ox) * k, 48 * k), ((92 + ox) * k, 152 * k)], fill=255)
+              return metal(m)
+
+
+          def ic_respawn():
+              N, k = icon_canvas()
+              m = Image.new("L", (N, N), 0)
+              d = ImageDraw.Draw(m)
+              arc_arrow(d, k, 100, 100, 66, 205, 335, 17)
+              arc_arrow(d, k, 100, 100, 66, 25, 155, 17)
+              d.ellipse([84 * k, 84 * k, 116 * k, 116 * k], fill=255)
+              return metal(m)
+
+
+          def ic_minus():
+              N, k = icon_canvas()
+              m = Image.new("L", (N, N), 0)
+              ImageDraw.Draw(m).rounded_rectangle([26 * k, 84 * k, 174 * k, 116 * k], radius=14 * k, fill=255)
+              return metal(m)
+
+
+          def ic_brake_rear():
+              N, k = icon_canvas()
+              m = Image.new("L", (N, N), 0)
+              d = ImageDraw.Draw(m)
+              d.polygon([(46 * k, 150 * k), (150 * k, 70 * k), (170 * k, 94 * k), (66 * k, 174 * k)], fill=255)   # pedal arm
+              d.rounded_rectangle([118 * k, 40 * k, 186 * k, 100 * k], radius=14 * k, fill=255)                   # pad
+              d.ellipse([26 * k, 138 * k, 70 * k, 182 * k], fill=255)
+              img = metal(m)
+              ImageDraw.Draw(img).ellipse([40 * k, 152 * k, 56 * k, 168 * k], fill=(34, 36, 44, 255))
+              return img
+
+
+          ICON_FN.update({"gear_up": lambda: ic_gear(True), "gear_down": lambda: ic_gear(False), "look_back": ic_look_back,
+                          "rewind": ic_rewind, "respawn": ic_respawn, "minus": ic_minus, "brake_rear": ic_brake_rear})
+
+
+          def label(layer, key, text_label, cx, cy, size_letter, size_icon):
+              spec = ICONS.get(key, "")
+              both = spec.endswith("+")
+              name = spec.rstrip("+")
+              if name in ICON_FN:
+                  if both:
+                      text(layer, cx, cy - size_icon * 0.40, text_label, size_letter * 0.5)
+                      paste_icon(layer, name, cx, cy + size_icon * 0.20, size_icon * 0.66)
+                  else:
+                      paste_icon(layer, name, cx, cy, size_icon)
+                      if name == "target":
+                          text(layer, cx, cy + 2, text_label, 52 if len(text_label) < 2 else 44)
+              else:
+                  text(layer, cx, cy + 2, text_label, size_letter)
+
+
+          # ======================================================================
+          #  every key is a glass diamond (no teardrops / pills / arms)
+          # ======================================================================
+          def diamond_key(key, label_txt, pressed, r=122):
+              w = h = 256
+              img = glass(diamond_mask(w, h, 128, 128, r), 1.0, pressed)
+              g = layer_for(img)
+              label(g, key, label_txt, 128, 130, 100 if len(label_txt) < 2 else 78, 138)
+              finish(add_glyphs(img, g), key, w, h, pressed)
+
+
+          def dpad_cluster(pressed_dir=None):
+              """Four touching glass diamonds in the 96 pt D-pad box (384 px): up, left, right, down."""
+              size = 384
+              pos = {"up": (192, 96), "left": (96, 192), "right": (288, 192), "down": (192, 288)}
+              ang = {"up": 0, "right": math.pi / 2, "down": math.pi, "left": -math.pi / 2}
+              base = Image.new("RGBA", (size * SS, size * SS), (0, 0, 0, 0))
+              for name, (cx, cy) in pos.items():
+                  if pressed_dir is not None and name != pressed_dir:
+                      continue
+                  img = glass(diamond_mask(size, size, cx, cy, 90, 7), 0.78, pressed_dir is not None, bezel=12, gap=2.4, rim=5.4, glow=0.3)
+                  g = layer_for(img)
+                  spec = ICONS.get("dpad_" + name, "")
+                  if spec.rstrip("+") in ICON_FN:
+                      paste_icon(g, spec.rstrip("+"), cx, cy, 78)
+                  else:
+                      d = ImageDraw.Draw(g)
+                      ux, uy = math.sin(ang[name]), -math.cos(ang[name])
+                      for off in (4, 32):
+                          chevron(d, cx + ux * (off - 12), cy + uy * (off - 12), ang[name], 22, 10)
+                  base = Image.alpha_composite(base, add_glyphs(img, g))
+              return base
+
+
+          def dpad():
+              size = 384
+              finish(dpad_cluster(), "dpad", size, size)
+              for name in ("up", "right", "down", "left"):
+                  finish(dpad_cluster(name), f"dpad_pressed_{name}", size, size)
+
+
+          for pressed in (False, True):
+              for n in "abxy":
+                  diamond_key(n, n.upper(), pressed)
+              for n in ("l3", "r3", "zl", "zr", "l", "r"):
+                  diamond_key(n, n.upper(), pressed)
+              diamond_key("plus", "+", pressed)
+              diamond_key("minus", "-", pressed)
+              stick_knob(pressed)
+          dpad()
+          stick_ring()
+          print(f"{len(list(OUT.glob('*.png')))} PNG files in {OUT} (accent: {accent_name}; icons: {ICONS or 'letters'})")
+          PYEOF
+              python "$RUNNER_TEMP/make_skin_moto.py" "$DEST" --accent "$ACCENT" --icons "${SKIN_ICONS:-}"
+              ;;
+            repo*)
+              shopt -s nocaseglob nullglob
+              FILES=(_mine/skin/*.png)
+              if [[ ${#FILES[@]} -eq 0 ]]; then
+                echo "::error::No PNG files in the skin/ folder of this repo."
+                exit 1
+              fi
+              cp "${FILES[@]}" "$DEST"/
+              ;;
+            Skin_URL*)
+              if [[ -z "${SKIN_URL:-}" ]]; then
+                echo "::error::Secret Skin_URL is empty."
+                exit 1
+              fi
+              ID="$(python - "$SKIN_URL" <<'PYEOF'
+          import re, sys
+          m = re.search(r"/d/([-A-Za-z0-9_]{20,})", sys.argv[1]) or re.search(r"[?&]id=([-A-Za-z0-9_]{20,})", sys.argv[1]) or re.fullmatch(r"\s*([-A-Za-z0-9_]{20,})\s*", sys.argv[1])
+          if not m:
+              raise SystemExit("Could not read a Google Drive file ID from Skin_URL")
+          print(m.group(1))
+          PYEOF
+              )"
+              python -m pip install --quiet gdown
+              gdown --quiet "$ID" -O "$RUNNER_TEMP/skin.zip"
+              mkdir -p "$RUNNER_TEMP/skin_unzip"
+              unzip -q -o "$RUNNER_TEMP/skin.zip" -d "$RUNNER_TEMP/skin_unzip"
+              find "$RUNNER_TEMP/skin_unzip" -type f -iname '*.png' ! -path '*/__MACOSX/*' -exec cp {} "$DEST"/ \;
+              ;;
+          esac
+
+          # keep only the names the app reads (lower-case), warn about the rest
+          python - "$DEST" <<'PYEOF'
+          import sys
+          from pathlib import Path
+          dest = Path(sys.argv[1])
+          base = "a b x y l3 r3 l r zl zr plus minus dpad stick_ring stick_knob".split()
+          ok = set(base) | {n + "_pressed" for n in base} | {"dpad_pressed_" + d for d in ("up", "down", "left", "right")}
+          kept = 0
+          for f in sorted(dest.iterdir()):
+              low = f.name.lower()
+              if low.endswith(".png") and low[:-4] in ok:
+                  if f.name != low:
+                      f.rename(dest / low)
+                  kept += 1
+              else:
+                  print(f"::warning::Ignoring {f.name}: not a skin file name the app reads")
+                  f.unlink()
+          if not kept:
+              raise SystemExit("No usable skin PNG files were found.")
+          print(f"{kept} skin file(s) ready:", " ".join(sorted(p.stem for p in dest.iterdir())))
+          PYEOF
+
       - name: Install dependencies
         shell: bash
         run: |
@@ -282,6 +1283,39 @@ jobs:
           dotnet --version
           python --version
           df -h /
+
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          set +e
+          df -h / | tail -1
+          APPS="/Applications"
+          DEV="$(xcode-select -p 2>/dev/null)"
+          if [[ -z "$DEV" || ! -d "$DEV" ]]; then
+            echo "No Xcode selected; not removing anything."
+            exit 0
+          fi
+          # the selected Xcode.app, with symlinks resolved (Xcode.app may point to Xcode_27.x.app)
+          SEL="$(cd "$DEV/../.." 2>/dev/null && pwd -P)"
+          echo "Selected Xcode: $SEL"
+          if [[ -z "$SEL" || "$SEL" != *.app ]]; then
+            echo "Could not resolve the selected Xcode; not removing anything."
+            exit 0
+          fi
+          for x in "$APPS"/Xcode_*.app; do
+            [[ -d "$x" ]] || continue
+            REAL="$(cd "$x" 2>/dev/null && pwd -P)"
+            if [[ "$REAL" != "$SEL" ]]; then
+              echo "Removing unused $x"
+              sudo rm -rf "$x"
+            fi
+          done
+          # simulator runtimes are never used by an IPA build
+          xcrun simctl delete all >/dev/null 2>&1
+          sudo rm -rf /Library/Developer/CoreSimulator/Volumes/* /Library/Developer/CoreSimulator/Images/* 2>/dev/null
+          rm -rf "$HOME/Library/Android" "$HOME/Library/Developer/CoreSimulator" 2>/dev/null
+          df -h / | tail -1
+          exit 0
 
       - name: Download game files and keys
         env:
@@ -469,7 +1503,7 @@ jobs:
                   )
 
               validate_package(source)
-              shutil.copy2(source, target)
+              shutil.move(str(source), str(target))   # move, not copy: keeps the runner disk free
               with (work / "labels.tsv").open("a", encoding="utf-8") as lf:
                   lf.write(f"{label}\t{target.name}\n")
 
@@ -524,6 +1558,12 @@ jobs:
                   for package in packages:
                       add_package(package, label)
 
+                  # the archive and its extraction folder are no longer needed:
+                  # free their space now (a 13 GB RAR would otherwise stay twice on disk)
+                  source.unlink()
+                  shutil.rmtree(extract_dir, ignore_errors=True)
+                  print(f"{label}: archive removed to free disk space.")
+
               else:
                   print(
                       f"{label}: not a RAR archive; "
@@ -548,7 +1588,7 @@ jobs:
                           f"Output package already exists: {target.name}"
                       )
 
-                  shutil.copy2(source, target)
+                  shutil.move(str(source), str(target))   # move, not copy: keeps the runner disk free
                   validate_package(target)
                   with (work / "labels.tsv").open("a", encoding="utf-8") as lf:
                       lf.write(f"{label}\t{target.name}\n")
@@ -783,6 +1823,35 @@ jobs:
 
           echo "IPA successfully created: $OUTPUT"
           ls -lh "$OUTPUT"
+
+      - name: Embed skin files into the IPA
+        if: ${{ !startsWith(inputs.skin_source, 'none') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          IPA="$RUNNER_TEMP/NxNative.ipa"
+          ls -lh "$IPA"
+          # awk reads the whole listing: grep -m1 would close the pipe early and, with pipefail, fail the step (SIGPIPE) on a big IPA
+          APP="$(unzip -Z1 "$IPA" | awk '!f && /^Payload\/[^\/]+\.app\//{split($0,a,"/"); print a[1] "/" a[2]; f=1}')"
+          if [[ -z "$APP" ]]; then
+            echo "::error::Could not find Payload/<App>.app inside the IPA."
+            unzip -Z1 "$IPA" | head -20 || true
+            exit 1
+          fi
+          echo "App bundle: $APP"
+          ADD="$RUNNER_TEMP/ipa_add"
+          rm -rf "$ADD"; mkdir -p "$ADD/$APP/skin"
+          cp "$RUNNER_TEMP"/skin_embed/*.png "$ADD/$APP/skin/"
+          echo "Adding $(ls "$ADD/$APP/skin" | wc -l | tr -d ' ') skin file(s) to the IPA"
+          # add to the existing archive without unpacking it (an unsigned IPA has nothing to re-sign)
+          (cd "$ADD" && zip -r -X "$IPA" Payload) | tail -5
+          COUNT="$(unzip -Z1 "$IPA" | awk -v p="$APP/skin/" 'index($0,p)==1 && /\.png$/ {n++} END{print n+0}')"
+          echo "Skin PNG files now inside the IPA: $COUNT"
+          if [[ "$COUNT" -lt 1 ]]; then
+            echo "::error::The skin files are not in the IPA after zip."
+            exit 1
+          fi
+          ls -lh "$IPA"
 
       - name: Upload IPA to Cloudflare R2
         id: r2
