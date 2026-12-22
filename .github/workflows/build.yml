@@ -302,11 +302,8 @@ jobs:
           PATH = Path(sys.argv[1] if len(sys.argv) > 1 else "dm/ios/Sources/DmGamepad.m")
 
           ANCHOR_METHODS = "- (void)refresh {   // pressed state → fill, sticks → knob position\n"
-          ANCHOR_LAYOUT = (
-              "    in.frame = _knob.bounds; in.path = ip; CGPathRelease(ip);\n"
-              "    [CATransaction commit];\n"
-              "    [self refresh];\n"
-          )
+          # the last line that sets the knob's inner circle; the main branch and the no-bc fork both have it, inside the layout transaction
+          ANCHOR_LAYOUT = "    in.frame = _knob.bounds; in.path = ip; CGPathRelease(ip);\n"
           ANCHOR_REFRESH_END = (
               "    _knob.position = CGPointMake(h.x + o.x, h.y + o.y); _knob.fillColor = (_stick[0] ? _cOn : _cIdle).CGColor;\n"
               "    [CATransaction commit];\n"
@@ -422,7 +419,11 @@ jobs:
                   s.opacity = op;
               }
               CALayer *rs = skinLayerNamed(_ring, @"dmskin", NO);
-              if (rs) { skinClear(_ring); rs.opacity = op; }
+              if (rs) {
+                  skinClear(_ring); rs.opacity = op;
+                  CGRect rr = CGPathGetBoundingBox(_ring.path);   // a floating stick moves its ring in refresh
+                  if (!CGRectIsNull(rr) && !CGRectIsEmpty(rr)) skinPlace(rs, rr);
+              }
               CALayer *ks = skinLayerNamed(_knob, @"dmskin", NO);
               if (ks) {
                   skinClear(_knob);
@@ -444,6 +445,10 @@ jobs:
               if "dmskin" in text:
                   print("::notice::Touch skins are already in DmGamepad.m.")
                   return 0
+              for ident in ("_faceBits", "_dpadBits", "_btnBits", "_padOpacity", "_ring", "_knob", "_key[", "_label[", "B_LEFT", "B_DOWN"):
+                  if ident not in text:
+                      print(f"::warning::Touch skins not added: DmGamepad.m has no '{ident}' (the upstream code changed).")
+                      return 0
               for name, anchor in (("methods", ANCHOR_METHODS), ("layout", ANCHOR_LAYOUT), ("refresh", ANCHOR_REFRESH_END)):
                   n = text.count(anchor)
                   if n != 1:
@@ -452,7 +457,7 @@ jobs:
               text = text.replace(ANCHOR_METHODS, SKIN_CODE + ANCHOR_METHODS, 1)
               text = text.replace(
                   ANCHOR_LAYOUT,
-                  "    in.frame = _knob.bounds; in.path = ip; CGPathRelease(ip);\n    [self skinLayout];\n    [CATransaction commit];\n    [self refresh];\n",
+                  ANCHOR_LAYOUT + "    [self skinLayout];\n",
                   1,
               )
               text = text.replace(
@@ -469,7 +474,11 @@ jobs:
               sys.exit(main())
           PYEOF
           python "$RUNNER_TEMP/patch_touch_skin.py" dm/ios/Sources/DmGamepad.m
-          grep -c "dmskin" dm/ios/Sources/DmGamepad.m || true
+          if ! grep -q "dmskin" dm/ios/Sources/DmGamepad.m; then
+            echo "::error::The touch-skin patch was NOT applied (this source's DmGamepad.m differs). The IPA would have no skins, so the build stops here. Send this log."
+            exit 1
+          fi
+          echo "Touch-skin patch is in DmGamepad.m ($(grep -c dmskin dm/ios/Sources/DmGamepad.m) lines)"
 
       - name: Prepare skin files to embed in the IPA
         if: ${{ !startsWith(inputs.skin_source, 'none') }}
