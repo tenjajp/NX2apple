@@ -18,13 +18,14 @@ on:
         type: string
         default: ""
       romfs_mode:
-        description: "Game files: bundled inside the IPA (default), or separate = small IPA plus a RomFS.img you copy to the app's Documents folder"
+        description: "Game files: bundled inside the IPA (default); separate = small IPA plus a RomFS.img to copy to Documents; IPA only = like separate but uploads just the IPA (keep using the RomFS.img you already copied; same game version needed)"
         required: true
         type: choice
         default: "bundle (game inside the IPA)"
         options:
           - "bundle (game inside the IPA)"
           - "separate (small IPA + RomFS.img)"
+          - "separate, IPA only (reuse the RomFS.img already on the phone)"
       xcode:
         description: "Toolchain: 26.6 on macos-latest (the tested path), or Xcode 27.2 on the xcode-27 runner (iOS 27 SDK)"
         required: true
@@ -46,6 +47,11 @@ on:
         required: false
         type: string
         default: ""
+      shader_cache:
+        description: "Keep the shader compile cache between runs (GitHub cache, per game): the first build is slow, later builds of the same game reuse it"
+        required: true
+        type: boolean
+        default: true
       skin_source:
         description: "Skin files to put INSIDE the IPA (needs no manual copying). built-in = glossy carbon style generated at build time; repo folder = PNGs in a skin/ folder of THIS repo; Skin_URL = secret with a Drive link to a .zip of PNGs"
         required: true
@@ -276,6 +282,165 @@ jobs:
                       print(f"  line {i}: {l.strip()[:150]}")
           PY
           grep -n -B1 -A3 "outputResolutionMotionVectorsEnabled" dm/gfx/nvn/nvn_mtl.m | cut -c1-160 || true
+
+      - name: Add Stretch picture setting / separate touch keys (optional)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/patch_pad_extras.py" <<'PYEOF'
+          #!/usr/bin/env python3
+          """Two optional nxnative iOS patches, run from the repo root:
+
+            python patch_pad_extras.py stretch   picture fills the whole screen (new "Stretch picture" setting)
+            python patch_pad_extras.py split     A, B, X, Y, L, ZL, R, ZR each move/resize on their own in "Edit Touch Controls"
+
+          Every anchor must match exactly once, otherwise nothing is written and the script exits 1 (the build stops, no silent skip).
+          """
+          import re, sys
+          from pathlib import Path
+
+          SRC = Path("dm/ios/Sources")
+
+
+          def die(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+
+          def rep(text, old, new, what):
+              n = text.count(old)
+              if n != 1:
+                  die(f"{what}: anchor found {n} times (expected 1); the upstream code changed.")
+              return text.replace(old, new, 1)
+
+
+          # ---------------------------------------------------------------- stretch
+          def stretch():
+              f = SRC / "front_ios.m"
+              t = f.read_text(encoding="utf-8")
+              if "stretchPicture" in t:
+                  print("::notice::Stretch already present.")
+                  return
+              t = rep(t, "@property (nonatomic) BOOL customPicture;",
+                      "@property (nonatomic) BOOL stretchPicture;   // DM_PICTURE_STRETCH: the picture fills the whole screen\n@property (nonatomic) BOOL customPicture;", "stretch prop")
+              t = rep(t, "    self.customPicture = custom && atoi(custom) != 0;\n",
+                      "    self.customPicture = custom && atoi(custom) != 0;\n    { const char *st = getenv(\"DM_PICTURE_STRETCH\"); self.stretchPicture = st && atoi(st) != 0; }\n", "stretch env")
+              t = rep(t, "    if (!onTV) self.game.frame = layout.game;\n",
+                      "    if (!onTV && self.stretchPicture && !layout.separated && b.size.width > b.size.height) layout.game = b;   // stretch: whole screen, nothing cut\n"
+                      "    if (!onTV) self.game.frame = layout.game;\n", "stretch layout")
+              t = rep(t, '    if (!strcmp(env, "DM_VIEWPORT_CUSTOM")) {\n',
+                      '    if (!strcmp(env, "DM_PICTURE_STRETCH")) {\n'
+                      '        if (value) { g_root.stretchPicture = atoi(value) != 0; [g_root.view setNeedsLayout]; }\n'
+                      '        return true;\n    }\n'
+                      '    if (!strcmp(env, "DM_VIEWPORT_CUSTOM")) {\n', "stretch live")
+              f.write_text(t, encoding="utf-8")
+
+              f = Path("dm/games/settings.tsv")
+              t = f.read_text(encoding="utf-8")
+              if "DM_PICTURE_STRETCH" not in t:
+                  lines = t.split("\n")
+                  idx = [i for i, l in enumerate(lines) if l.startswith("DM_VIEWPORT_CUSTOM\t")]
+                  if len(idx) != 1:
+                      die("settings.tsv: DM_VIEWPORT_CUSTOM row not found once")
+                  lines.insert(idx[0] + 1, "DM_PICTURE_STRETCH\ttoggle\t-\t0\tplatform:ios\tGame\tStretch picture\tFills the whole screen; the picture is stretched, nothing is cut off.")
+                  f.write_text("\n".join(lines), encoding="utf-8")
+
+              f = SRC / "LauncherRow.swift"
+              t = f.read_text(encoding="utf-8")
+              t = rep(t, '        "DM_VIEWPORT_CUSTOM": "rectangle.inset.filled",\n',
+                      '        "DM_VIEWPORT_CUSTOM": "rectangle.inset.filled",\n        "DM_PICTURE_STRETCH": "arrow.up.left.and.arrow.down.right",\n', "symbol")
+              f.write_text(t, encoding="utf-8")
+
+              f = SRC / "player_env.h"
+              t = f.read_text(encoding="utf-8")
+              m = re.search(r"(static const char \*const allowed\[\] = \{\n)(.*?)(\n    \};)", t, re.S)
+              if not m:
+                  die("player_env.h: allowed[] not found")
+              keys = re.findall(r'"([^"]+)"', m.group(2))
+              if "DM_PICTURE_STRETCH" not in keys:
+                  keys.append("DM_PICTURE_STRETCH")
+              keys.sort()   # binary search needs strcmp order (all ASCII upper/underscore, plain sort matches)
+              body = "\n".join("        " + " ".join(f'"{k}",' for k in keys[i:i + 4]) for i in range(0, len(keys), 4))
+              t = t[:m.start()] + m.group(1) + body + m.group(3) + t[m.end():]
+              f.write_text(t, encoding="utf-8")
+              print("Stretch picture added.")
+
+
+          # ---------------------------------------------------------------- split
+          def split():
+              f = SRC / "DmGamepad.m"
+              t = f.read_text(encoding="utf-8")
+              if "G_LK" in t:
+                  print("::notice::Split keys already present.")
+                  return
+              t = rep(t, "G_L3, G_R3, G_N };", "G_L3, G_R3, G_A, G_B, G_X, G_Y, G_LK, G_RK, G_N };", "enum")
+              t = rep(t, '@"l3", @"r3"};', '@"l3", @"r3", @"a", @"b", @"x", @"y", @"l", @"r"};', "names")
+              # per-key face helpers
+              old = t[t.index("- (CGPoint)faceCenter { "):t.index("- (CGPoint)stickHome { ")]
+              new = '''- (CGFloat)faceR { return K_FACE_R * self.u; }
+          - (CGFloat)faceRk:(int)b { return K_FACE_R * self.u * [self groupScale:groupOf(b)]; }   // each key has its own size
+          - (CGFloat)faceHitRk:(int)b { return MAX([self faceRk:b] * 1.25, _layout.separated ? 22 : 0); }
+          - (CGPoint)faceSlot:(int)b {   // the built-in place of key b (the swap puts A where B is, X where Y is)
+              CGPoint c = self.faceCenterBase; CGFloat g = K_FACE_GAP * self.u;
+              if (_swapFace) b ^= 1;
+              switch (b) { case B_A: return CGPointMake(c.x + g, c.y); case B_B: return CGPointMake(c.x, c.y + g); case B_X: return CGPointMake(c.x, c.y - g); default: return CGPointMake(c.x - g, c.y); } }
+          - (CGPoint)facePos:(int)b { return [self groupAnchor:groupOf(b)]; }
+          '''
+              t = t.replace(old, new, 1)
+              t = rep(t, "        case B_A: case B_B: case B_X: case B_Y: return G_FACE;\n        case B_ZL: case B_L: return G_LSHOULDER;\n        case B_ZR: case B_R: return G_RSHOULDER;\n",
+                      "        case B_A: return G_A;\n        case B_B: return G_B;\n        case B_X: return G_X;\n        case B_Y: return G_Y;\n"
+                      "        case B_ZL: return G_LSHOULDER;\n        case B_L: return G_LK;\n        case B_ZR: return G_RSHOULDER;\n        case B_R: return G_RK;\n", "groupOf")
+              t = rep(t, "(g == G_DPAD ? self.dpadOn :", "(g == G_FACE ? NO : g == G_DPAD ? self.dpadOn :", "groupShown")
+              t = rep(t, "        case G_FACE: return self.faceCenterBase;\n",
+                      "        case G_FACE: return self.faceCenterBase;\n"
+                      "        case G_A: case G_B: case G_X: case G_Y: return [self faceSlot:B_A + (g - G_A)];\n"
+                      "        case G_LK: return [self dropCenterBase:B_L];\n        case G_RK: return [self dropCenterBase:B_R];\n"
+                      "        case G_LSHOULDER: return [self dropCenterBase:B_ZL];\n        case G_RSHOULDER: return [self dropCenterBase:B_ZR];\n", "groupBase")
+              # drop the old averaged shoulder base (now handled above)
+              i = t.index("        case G_LSHOULDER: case G_RSHOULDER: { int z = g == G_LSHOULDER")
+              j = t.index("        case G_MINUS: return [self pillCenterBase", i)
+              t = t[:i] + t[j:]
+              i = t.index("        case G_LSHOULDER: case G_RSHOULDER: { CGFloat r = MAX(K_ZL_R, K_L_R)")
+              j = t.index("        case G_MINUS: case G_PLUS: return CGSizeMake(K_PILL_W", i)
+              t = t[:i] + ("        case G_A: case G_B: case G_X: case G_Y: return CGSizeMake(K_FACE_R * u, K_FACE_R * u);\n"
+                           "        case G_LSHOULDER: case G_RSHOULDER: return CGSizeMake(K_ZL_R * u * K_DROP_TIP, K_ZL_R * u * K_DROP_TIP);\n"
+                           "        case G_LK: case G_RK: return CGSizeMake(K_L_R * u * K_DROP_TIP, K_L_R * u * K_DROP_TIP);\n") + t[j:]
+              # sites
+              t = rep(t, "    if (dist(p, self.faceCenter) <= self.faceGap + mr) return NO;\n    for (int b = B_A; b <= B_Y; b++) if (dist(p, [self facePos:b]) <= self.faceR + hr) return NO;\n",
+                      "    for (int b = B_A; b <= B_Y; b++) if (dist(p, [self facePos:b]) <= [self faceRk:b] + hr) return NO;\n", "avoid")
+              t = rep(t, "    uint64_t m = 0; CGFloat r = self.faceHitR;\n    for (int b = B_A; b <= B_Y; b++) if (dist(p, [self facePos:b]) <= r) m |= 1ull << b;\n",
+                      "    uint64_t m = 0;\n    for (int b = B_A; b <= B_Y; b++) if (dist(p, [self facePos:b]) <= [self faceHitRk:b]) m |= 1ull << b;\n", "faceAt")
+              t = rep(t, "    if (dist(p, self.faceCenter) / (self.faceGap + MAX(self.faceR * 1.6, self.faceHitR)) <= 1) return YES;\n",
+                      "    for (int b = B_A; b <= B_Y; b++) if (dist(p, [self facePos:b]) <= MAX([self faceRk:b] * 1.6, [self faceHitRk:b])) return YES;\n", "controlAt")
+              t = rep(t, "        CGFloat f = dist(p, self.faceCenter) / (self.faceGap + MAX(self.faceR * 1.6, self.faceHitR)); if (f <= best) { best = f; kind = C_FACE; }\n",
+                      "        for (int fb = B_A; fb <= B_Y; fb++) { CGFloat f = dist(p, [self facePos:fb]) / MAX([self faceRk:fb] * 1.6, [self faceHitRk:fb]); if (f <= best) { best = f; kind = C_FACE; } }\n", "touchBegan")
+              t = rep(t, "setPath(_key[b], circlePath(c, self.faceR)); placeLabel(_label[b], c, 20 * u * [self groupScale:G_FACE]); }",
+                      "setPath(_key[b], circlePath(c, [self faceRk:b])); placeLabel(_label[b], c, 20 * u * [self groupScale:groupOf(b)]); }", "draw")
+              for bad in (r"self\.faceCenter\b", r"self\.faceGap\b", r"self\.faceHitR\b", r"groupScale:G_FACE"):
+                  if re.search(bad, t):
+                      die(f"split: leftover use of {bad}")
+              f.write_text(t, encoding="utf-8")
+              print("Split keys added.")
+
+
+          def main():
+              if len(sys.argv) < 2 or sys.argv[1] not in ("stretch", "split"):
+                  die("usage: patch_pad_extras.py stretch|split")
+              {"stretch": stretch, "split": split}[sys.argv[1]]()
+
+
+          main()
+          PYEOF
+          # Stretch picture: always added (a switch in the app's settings, off until you turn it on)
+          python "$RUNNER_TEMP/patch_pad_extras.py" stretch
+          grep -q "stretchPicture" dm/ios/Sources/front_ios.m || { echo "::error::Stretch patch not applied"; exit 1; }
+          # separate A/B/X/Y/L/ZL/R/ZR keys: always added when the source has the editor groups (BC fallback / no-bc source)
+          if grep -q "G_LSHOULDER" dm/ios/Sources/DmGamepad.m; then
+            python "$RUNNER_TEMP/patch_pad_extras.py" split
+            grep -q "G_LK" dm/ios/Sources/DmGamepad.m || { echo "::error::Split-keys patch not applied"; exit 1; }
+          else
+            echo "::notice::This source (standard) has no touch-control editor groups, so the keys stay as in the original; use the BC fallback device for separate keys."
+          fi
 
       - name: Add PNG touch-control skin support (optional)
         if: startsWith(inputs.touch_skins, 'on') || !startsWith(inputs.skin_source, 'none')
@@ -1781,6 +1946,16 @@ jobs:
           } 2>&1 | tee "$RUNNER_TEMP/logs/shader-chain.log"
           exit 0
 
+      - name: Restore shader compile cache
+        id: shcache
+        if: ${{ inputs.shader_cache }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/GameFiles/*_build/shader/cache
+          key: nxshader-${{ env.DM_GAME || 'auto' }}-${{ startsWith(inputs.xcode, 'Xcode 27') && 'x27' || 'x26' }}-${{ github.run_id }}
+          restore-keys: |
+            nxshader-${{ env.DM_GAME || 'auto' }}-${{ startsWith(inputs.xcode, 'Xcode 27') && 'x27' || 'x26' }}-
+
       - name: Build unsigned IPA
         shell: bash
         env:
@@ -1832,6 +2007,14 @@ jobs:
 
           echo "IPA successfully created: $OUTPUT"
           ls -lh "$OUTPUT"
+
+      - name: Save shader compile cache
+        if: ${{ always() && inputs.shader_cache }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/GameFiles/*_build/shader/cache
+          key: nxshader-${{ env.DM_GAME || 'auto' }}-${{ startsWith(inputs.xcode, 'Xcode 27') && 'x27' || 'x26' }}-${{ github.run_id }}
 
       - name: Embed skin files into the IPA
         if: ${{ !startsWith(inputs.skin_source, 'none') }}
@@ -1893,7 +2076,7 @@ jobs:
           aws s3 cp "$RUNNER_TEMP/NxNative.ipa" "s3://${R2_BUCKET}/${KEY}" \
             --endpoint-url "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
 
-          if [[ "${ROMFS_MODE:-}" == separate* ]]; then
+          if [[ "${ROMFS_MODE:-}" == separate* && "${ROMFS_MODE:-}" != *"IPA only"* ]]; then
             IMG="$(find "$RUNNER_TEMP/GameFiles" -type f -iname 'RomFS.img' | head -1 || true)"
             if [[ -z "$IMG" ]]; then
               echo "::error::Separate mode, but RomFS.img was not found."
