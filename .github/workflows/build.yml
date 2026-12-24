@@ -362,9 +362,17 @@ jobs:
                       "    if (!onTV) self.game.frame = layout.game;\n", "stretch layout")
               t = rep(t, '    if (!strcmp(env, "DM_VIEWPORT_CUSTOM")) {\n',
                       '    if (!strcmp(env, "DM_PICTURE_STRETCH")) {\n'
-                      '        if (value) { g_root.stretchPicture = atoi(value) != 0; [g_root.view setNeedsLayout]; }\n'
+                      '        if (value) { setenv("DM_PICTURE_STRETCH", value, 1); g_root.stretchPicture = atoi(value) != 0; [g_root.view setNeedsLayout]; }\n'
                       '        return true;\n    }\n'
                       '    if (!strcmp(env, "DM_VIEWPORT_CUSTOM")) {\n', "stretch live")
+              f.write_text(t, encoding="utf-8")
+
+              # The Metal present draws the picture aspect-fitted (black bars) in the view; with Stretch it fills the whole canvas
+              f = Path("dm/gfx/nvn/nvn_mtl.m")
+              t = f.read_text(encoding="utf-8")
+              t = rep(t, "static MTLViewport present_viewport(double pw, double ph, double dw, double dh) {\n",
+                      "static MTLViewport present_viewport(double pw, double ph, double dw, double dh) {\n"
+                      "    { const char *st = getenv(\"DM_PICTURE_STRETCH\"); if (st && atoi(st) != 0) return (MTLViewport){0, 0, dw, dh, 0, 1}; }   // Stretch picture: the whole canvas, no bars\n", "present viewport")
               f.write_text(t, encoding="utf-8")
 
               f = Path("dm/games/settings.tsv")
