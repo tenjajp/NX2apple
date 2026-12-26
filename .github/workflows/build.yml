@@ -47,11 +47,6 @@ on:
         required: false
         type: string
         default: ""
-      keep_30fps_trinity:
-        description: "Pokémon Scarlet/Violet only: keep the game's original 30 fps (turns off nxnative's 60 fps patch and its indoor-movement fix). Use if the character shakes / shows double images indoors at 60 fps. Other games: no effect"
-        required: true
-        type: boolean
-        default: false
       shader_cache:
         description: "Keep the shader compile cache between runs (GitHub cache, per game): the first build is slow, later builds of the same game reuse it"
         required: true
@@ -287,33 +282,6 @@ jobs:
                       print(f"  line {i}: {l.strip()[:150]}")
           PY
           grep -n -B1 -A3 "outputResolutionMotionVectorsEnabled" dm/gfx/nvn/nvn_mtl.m | cut -c1-160 || true
-
-      - name: Keep original 30 fps for Pokémon Scarlet/Violet (optional)
-        if: inputs.keep_30fps_trinity
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Replaces the profile's patches.py (60 fps refresh-rate patch + indoor-movement fix) with an empty one, so the game keeps its stock 30 fps timing
-          DONE=0
-          for ID in 01008F6008C5E000 0100A3D008C5C000; do
-            F="dm/games/$ID/patches.py"
-            if [[ -f "$F" ]]; then
-              printf '"""Original 30 fps timing kept (build option keep_30fps_trinity): no 60 fps patch."""\nMATCH_CUTS = {}\nBINDING = []\n' > "$F"
-              echo "Disabled the 60 fps patch in $F"
-              DONE=1
-            fi
-          done
-          if [[ "$DONE" != 1 ]]; then
-            echo "::error::No Scarlet/Violet profile found in this source (dm/games/01008F6008C5E000 or 0100A3D008C5C000)."
-            exit 1
-          fi
-          python - <<'PY'
-          import importlib.util, glob
-          for f in glob.glob("dm/games/01008F6008C5E000/patches.py") + glob.glob("dm/games/0100A3D008C5C000/patches.py"):
-              spec = importlib.util.spec_from_file_location("p", f); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-              assert m.MATCH_CUTS == {} and m.BINDING == []
-          print("patches.py files are valid")
-          PY
 
       - name: Add Stretch picture setting / separate touch keys (optional)
         shell: bash
